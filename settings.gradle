@@ -1,0 +1,5 @@
+rootProject.name = 'AJS'
+
+includeBuild('common') {
+    name = 'common'
+}

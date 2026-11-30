@@ -1,0 +1,271 @@
+plugins {
+    id 'java-library'
+    id 'com.gradleup.shadow' version '9.2.0'
+    id 'net.neoforged.moddev' version '2.0.141'
+    id 'me.modmuss50.mod-publish-plugin' version '2.1.1'
+}
+
+apply from: file('../../gradle/target-conventions/shared.gradle')
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+
+commonJava {
+    // Exclude only common files with confirmed differences for this target.
+}
+configurations {
+    // Compile against the upstream API, but relocate Graal packages in the distributable jar.
+    graaljsShade {
+        canBeResolved = true
+        canBeConsumed = false
+    }
+
+    // Isolated from ordinary source-set runs so the packaged jar is not loaded twice.
+    packagedModRuntime {
+        canBeResolved = false
+        canBeConsumed = false
+    }
+
+    implementation.extendsFrom(graaljsShade)
+}
+
+dependencies {
+    graaljsShade("org.graalvm.polyglot:polyglot:${graaljs_version}")
+    graaljsShade("org.graalvm.polyglot:js:${graaljs_version}") {
+        exclude(group: 'org.graalvm.truffle', module: 'truffle-enterprise')
+        exclude(group: 'org.graalvm.sdk', module: 'nativeimage')
+    }
+
+    packagedModRuntime(files(tasks.named('shadowJar')))
+}
+
+tasks.named('sourcesJar', Jar).configure {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.named('test', Test).configure {
+    dependsOn tasks.named('shadowJar')
+    systemProperty('apricityjs.shadedJar', tasks.named('shadowJar').flatMap { it.archiveFile }.get().asFile.absolutePath)
+}
+
+neoForge {
+    version = neoforge_121_version
+
+    runs {
+        client {
+            client()
+            gameDirectory = file('run')
+            additionalRuntimeClasspathConfiguration.extendsFrom(configurations.graaljsShade)
+        }
+
+        server {
+            server()
+            programArgument '--nogui'
+            additionalRuntimeClasspathConfiguration.extendsFrom(configurations.graaljsShade)
+        }
+        packagedClient {
+            client()
+            gameDirectory = file('run-packaged-client')
+            loadedMods = []
+            additionalRuntimeClasspathConfiguration.extendsFrom(configurations.packagedModRuntime)
+            taskBefore tasks.named('shadowJar')
+        }
+
+        packagedServer {
+            server()
+            programArgument '--nogui'
+            gameDirectory = file('run-packaged-server')
+            loadedMods = []
+            additionalRuntimeClasspathConfiguration.extendsFrom(configurations.packagedModRuntime)
+            taskBefore tasks.named('shadowJar')
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+repositories {
+    mavenCentral()
+    mavenLocal()
+}
+// Keep the ordinary development jar separate from the self-contained artifact.
+tasks.named('jar', Jar).configure {
+    archiveClassifier = 'dev'
+}
+
+tasks.named('shadowJar').configure {
+    configurations = [project.configurations.graaljsShade]
+    archiveClassifier = ''
+    duplicatesStrategy = DuplicatesStrategy.WARN
+    mergeServiceFiles()
+
+    dependencies {
+        // The js coordinate is a dependency aggregator POM, not a ZIP artifact.
+        exclude(dependency('org.graalvm.js:js'))
+    }
+
+    relocate('org.graalvm', 'com.sighs.apricityjs.internal.shaded.graalvm')
+    relocate('com.oracle.svm', 'com.sighs.apricityjs.internal.shaded.svm')
+
+    manifest {
+        attributes('Multi-Release': 'true')
+    }
+}
+
+tasks.named('assemble').configure {
+    dependsOn tasks.named('shadowJar')
+}
+
+tasks.register('verifyGraalJsBundle') {
+    group = 'verification'
+    description = 'Checks the distributable NeoForge jar for relocated GraalJS classes and mod metadata.'
+    dependsOn tasks.named('shadowJar')
+
+    doLast {
+        def archiveFile = tasks.named('shadowJar').get().archiveFile.get().asFile
+        def requiredEntries = [
+                'META-INF/neoforge.mods.toml',
+                'META-INF/NOTICE-GRAALJS.txt',
+                'META-INF/services/com.oracle.truffle.api.provider.TruffleLanguageProvider',
+                'com/sighs/apricityjs/internal/shaded/graalvm/polyglot/Context.class',
+                'com/oracle/truffle/js/lang/JavaScriptLanguage.class'
+        ]
+        def entries = new LinkedHashSet<String>()
+        def manifest
+        def languageProviders
+
+        new java.util.jar.JarFile(archiveFile).withCloseable { jar ->
+            def iterator = jar.entries()
+            while (iterator.hasMoreElements()) {
+                entries.add(iterator.nextElement().name)
+            }
+            manifest = jar.manifest
+            def providerEntry = jar.getEntry('META-INF/services/com.oracle.truffle.api.provider.TruffleLanguageProvider')
+            languageProviders = jar.getInputStream(providerEntry).getText('UTF-8')
+        }
+
+        def missing = requiredEntries.findAll { !entries.contains(it) }
+        if (!missing.isEmpty()) {
+            throw new GradleException("Shaded GraalJS jar is missing required entries: ${missing.join(', ')}")
+        }
+
+        def unrelocatedGraal = entries.findAll {
+            it.startsWith('org/graalvm/') || it.startsWith('com/oracle/svm/')
+        }
+        if (!unrelocatedGraal.isEmpty()) {
+            throw new GradleException("Unrelocated Graal classes remain in ${archiveFile.name}: ${unrelocatedGraal.take(10).join(', ')}")
+        }
+
+        def bundledDevelopmentCode = entries.findAll {
+            it.startsWith('com/sighs/autojs/') ||
+                    it.startsWith('dev/latvian/mods/rhino/') ||
+                    it.startsWith('org/mozilla/javascript/') ||
+                    it.startsWith('dev/latvian/mods/kubejs/')
+        }
+        if (!bundledDevelopmentCode.isEmpty()) {
+            throw new GradleException("Development-only scripting dependencies were included in ${archiveFile.name}: ${bundledDevelopmentCode.take(10).join(', ')}")
+        }
+
+        if (!languageProviders.contains('com.oracle.truffle.js.lang.JavaScriptLanguageProvider') ||
+                !languageProviders.contains('com.oracle.truffle.regex.RegexLanguageProvider')) {
+            throw new GradleException("${archiveFile.name} is missing merged GraalJS language service providers.")
+        }
+
+        if (manifest?.mainAttributes?.getValue('Multi-Release') != 'true') {
+            throw new GradleException("${archiveFile.name} must declare Multi-Release: true.")
+        }
+
+        def publication = publishing.publications.getByName('mavenJava')
+        def primaryJar = publication.artifacts.findAll { it.classifier == null && it.extension == 'jar' }
+        if (primaryJar.size() != 1 || primaryJar.first().file.canonicalFile != archiveFile.canonicalFile) {
+            throw new GradleException('The target Maven publication must use the shaded GraalJS jar as its primary artifact.')
+        }
+
+        logger.lifecycle("Verified shaded GraalJS artifact: ${archiveFile} (${archiveFile.length()} bytes)")
+    }
+}
+
+tasks.named('processResources', ProcessResources).configure {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    def replaceProperties = [
+            minecraft_version     : neoforge_121_minecraft_version,
+            neoforge_version      : neoforge_121_version,
+            neoforge_version_range: neoforge_121_version_range,
+            mod_id                : mod_id,
+            mod_name              : mod_name,
+            mod_license           : mod_license,
+            mod_version           : mod_version,
+            mod_authors           : mod_authors,
+            mod_description       : mod_description
+    ]
+    inputs.properties replaceProperties
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand replaceProperties + [project: project]
+    }
+}
+
+apply from: file('../../gradle/target-conventions/hot-debug.gradle')
+apply from: file('../../gradle/target-conventions/publish.gradle')
+// Both platform and Maven publication paths use the self-contained jar. The
+// shared publishing convention remains unchanged for all other targets.
+publishMods {
+    file = tasks.named('shadowJar').flatMap { it.archiveFile }
+}
+
+publishing.publications.named('mavenJava').configure {
+    artifacts.removeAll { it.classifier == null }
+    artifact(tasks.named('shadowJar')) {
+        classifier = null
+    }
+}
+
+// NeoForge's packaged run keeps the distributable jar isolated from source sets,
+// so stage debug-only mod jars into that run's mods directory for AutoJS checks.
+def packagedDebugRuntimeClasspath = configurations.create('packagedDebugRuntimeClasspath') {
+    canBeResolved = false
+    canBeConsumed = false
+    extendsFrom(configurations.getByName('hotDebugRuntime'))
+    // Debug mod jars are staged in the run's mods folder, not duplicated on the module path.
+    exclude(group: 'com.sighs.autojs')
+    exclude(group: 'dev.latvian.mods')
+    // Avoid duplicate modules when the mods provide these libraries through Jar-in-Jar.
+    exclude(group: 'com.github.rtyley', module: 'animated-gif-lib-for-java')
+    exclude(group: 'dev.latvian.apps', module: 'tiny-java-server')
+}
+
+['Client', 'Server'].each { side ->
+    def runTask = tasks.named("runPackaged${side}")
+    def prepareRunTask = tasks.named("preparePackaged${side}Run")
+    def stageDebugMods = tasks.register("stagePackaged${side}DebugMods", Copy) {
+        group = 'verification'
+        description = "Stages AutoJS and other debug-only mods for the packaged ${side.toLowerCase()} run."
+        dependsOn tasks.named('verifyHotDebug')
+        from(configurations.named('hotDebugRuntime'))
+        eachFile { details ->
+            def isNeoForgeMod = new java.util.jar.JarFile(details.file).withCloseable { archive ->
+                archive.getEntry('META-INF/neoforge.mods.toml') != null
+            }
+            if (!isNeoForgeMod) {
+                details.exclude()
+            }
+        }
+        into(file("run-packaged-${side.toLowerCase()}/mods"))
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+        mustRunAfter prepareRunTask
+    }
+    neoForge.runs.named("packaged${side}").configure {
+        def runtimeClasspath = additionalRuntimeClasspathConfiguration
+        runtimeClasspath.setExtendsFrom(runtimeClasspath.extendsFrom.findAll {
+            it != configurations.getByName('hotDebugRuntime')
+        })
+        runtimeClasspath.extendsFrom(packagedDebugRuntimeClasspath)
+    }
+    runTask.configure {
+        dependsOn stageDebugMods
+    }
+}

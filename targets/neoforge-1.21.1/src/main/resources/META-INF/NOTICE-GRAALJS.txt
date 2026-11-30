@@ -1,0 +1,30 @@
+Third-party runtime notice: GraalJS / GraalVM Polyglot
+
+This NeoForge 1.21.1 proof-of-concept bundles GraalJS 25.5.5.0.3 using the
+following direct coordinates:
+
+- org.graalvm.polyglot:polyglot:25.5.5.0.3
+- org.graalvm.polyglot:js:25.5.5.0.3
+
+The resolved component graph also includes GraalVM SDK/Truffle components,
+js-language, regex, and the GraalVM-shadowed ICU4J and XZ components. The
+published Maven POM metadata for these components identifies UPL 1.0, MIT, and
+the Unicode/ICU License, depending on the component. See the POM metadata for
+each exact artifact and version.
+
+The GraalJS project documentation additionally distinguishes its default
+Oracle GraalVM-based `js` distribution (GraalVM Free Terms and Conditions,
+GFTC) from the `js-community` distribution. This notice records that upstream
+statement but does not determine how those terms apply to this mod's bundled
+Maven artifacts or redistribution.
+
+Official references:
+- GraalJS artifact and distribution information: https://github.com/oracle/graaljs
+- UPL 1.0: https://oss.oracle.com/licenses/upl/
+- GraalVM Free Terms and Conditions: https://www.oracle.com/downloads/licenses/graal-free-license.html
+- Unicode/ICU License: https://raw.githubusercontent.com/unicode-org/icu/main/LICENSE
+- GraalVM Maven POMs: https://central.sonatype.com/namespace/org.graalvm
+
+This notice is attribution and license identification only. It is not a legal
+compatibility determination for ApricityJS or its declared license. Review all
+resolved transitive components and their notices before publishing.
